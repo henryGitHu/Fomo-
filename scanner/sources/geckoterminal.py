@@ -3,6 +3,8 @@
 Endpoints used (per apiguide.geckoterminal.com):
   GET /api/v2/networks/{network}/trending_pools?include=base_token&page=N
   GET /api/v2/networks/{network}/new_pools?include=base_token&page=N
+  GET /api/v2/networks/{network}/pools/{pool}/ohlcv/minute?aggregate=5&limit=N&token=base
+      (5-minute candles, newest first - used by the Time Machine check)
 
 Pool attributes give price, % change, volume, buy/sell counts, reserve (liquidity),
 FDV / market cap and creation time. We use them to discover tokens, and as a
@@ -53,6 +55,37 @@ class GeckoTerminal:
                         break
                     out.extend(parse_pools(data, chain, feed))
         return out
+
+    def ohlcv_5m(self, chain_name: str, pool: str, limit: int = 288) -> list[tuple] | None:
+        """5-minute candles of a pool, oldest first: (ts, open, high, low, close).
+        None if the lookup failed."""
+        chain = next((c for c in self.cfg.enabled_chains if c.name == chain_name), None)
+        if chain is None or not chain.geckoterminal_id or not pool:
+            return None
+        url = f"{BASE}/networks/{chain.geckoterminal_id}/pools/{pool}/ohlcv/minute"
+        status, data = self.http.get_json_status(
+            url, bucket=BUCKET, headers=HEADERS, expected=(404,),
+            params={"aggregate": 5, "limit": min(1000, max(1, limit)), "currency": "usd", "token": "base"})
+        if status != 200:
+            return None
+        return parse_ohlcv(data)
+
+
+def parse_ohlcv(data) -> list[tuple]:
+    try:
+        rows = data["data"]["attributes"]["ohlcv_list"]
+    except (KeyError, TypeError):
+        return []
+    out = []
+    for r in rows or []:
+        try:
+            ts, o, h, l, c = (float(x) for x in r[:5])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if min(o, h, l, c) > 0 and h >= l:
+            out.append((ts, o, h, l, c))
+    out.sort()
+    return out
 
 
 def parse_pools(data, chain: Chain, feed: str, now: float | None = None) -> list[Candidate]:

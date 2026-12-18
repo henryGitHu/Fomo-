@@ -463,6 +463,36 @@ learning:
 
 
 # ---------------------------------------------------------------------
+# TIME MACHINE - before each paper trade, replay it thousands of times
+# from the token's own recent 5-minute candles (GeckoTerminal, free) and
+# check how often the target comes before the stop. Also checks what the
+# same target/stop really did from every past candle in that window.
+# Idea from the MIT-licensed "trader-timemachine" skill
+# (github.com/Jakeschincariol/day-trader-skill), adapted for crypto pools.
+# It's built from the last hours of data - not a prediction.
+# ---------------------------------------------------------------------
+timemachine:
+  enabled: true
+  # gate = skip trades whose replays lose money on average.
+  # info = never skip; just show the odds in the alert.
+  mode: gate
+  # Replays per trade. More = steadier numbers, a bit slower.
+  replays: 2000
+  # How much candle history to replay from (hours, up to 24 is free).
+  lookback_hours: 24
+  # Pools with fewer 5-minute candles than this get no verdict (and are
+  # NOT skipped). 24 candles = 2 hours.
+  min_history_bars: 24
+  # Average result per replayed trade (after costs, percent) needed to
+  # take the trade in gate mode. 0 = must at least break even.
+  min_expected_pct: 0
+  # Most checks per scan (each costs one GeckoTerminal request).
+  max_checks_per_scan: 4
+  # Fixed random seed: the same data always gives the same answer.
+  seed: 19
+
+
+# ---------------------------------------------------------------------
 # SUGGESTED TRADE - included in every alert. Only a suggestion: this
 # tool never places trades.
 # ---------------------------------------------------------------------

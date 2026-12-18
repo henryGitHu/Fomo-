@@ -22,6 +22,18 @@ case "${1:-help}" in
   review)   shift; as_scanner "'$PY' -m scanner.learning $*" ;;
   learn-now)
             as_scanner "'$PY' -m scanner.learning --retrain" ;;
+  reset-account)
+            shift
+            echo "This starts the paper account over at the starting balance (\$50)."
+            echo "Old trades are archived (not deleted) and a database backup is saved first."
+            read -r -p "Type yes to continue: " ans
+            if [ "$ans" = "yes" ]; then
+              sudo systemctl stop "$SERVICE"
+              as_scanner "'$PY' -m scanner.account --reset --yes $*"
+              sudo systemctl start "$SERVICE"; echo "Scanner restarted - trading and learning from \$50."
+            else
+              echo "Nothing changed."
+            fi ;;
   test-alert)
             as_scanner "'$PY' -m scanner.main --test-alert" ;;
   send-pnl) as_scanner "'$PY' -m scanner.main --send-pnl" ;;
@@ -58,6 +70,7 @@ Crypto Momentum Scanner - server commands (it never trades)
   scanner report          paper-trading report  (e.g. scanner report --days 7)
   scanner review          what the bot has learned + latest trade reviews
   scanner learn-now       re-analyse every trade right now
+  scanner reset-account   start the paper account over at \$50 (add --keep-learning to keep lessons)
   scanner test-alert      send a test message to your phone
   scanner send-pnl        send today's paper-trade chart now
   scanner edit-config     change settings (config.yaml), then restarts

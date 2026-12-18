@@ -327,13 +327,57 @@ for 12–20 trades, changes in small steps and checks that an improvement
 holds in both older and newer trades. Past results never guarantee the
 next trade.
 
+## Time Machine (replay each trade before taking it)
+
+Before each paper trade, the bot replays it **2,000 times** from the
+token's own recent 5-minute candles (up to 24 hours, from GeckoTerminal,
+free). Each replay rebuilds the next 4 hours from short runs of real past
+candles and checks whether the target or the stop comes first. It also
+checks what the same target and stop really did from every past candle in
+that window. The alert shows the odds:
+
+> ⏳ Time machine (2,000 replays of 180 candles): target first 52%, stop
+> first 31%, neither 17% · avg +2.4% per trade · past 133 starts: target 61, stop 40
+
+With `mode: gate` (the default), a trade whose replays **lose money on
+average after costs** is skipped. Pools with less than 2 hours of candles
+get no verdict and are **not** skipped. The self-learning layer also tracks
+how trades did by Time Machine verdict, so it can tell whether the check
+is really helping.
+
+The idea comes from the MIT-licensed "trader-timemachine" skill in
+[day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill),
+which does this for US stocks; this is a rewrite for 24/7 crypto pools.
+Honest limit: it replays the token's last hours. A coin that has only gone
+up lately replays mostly green, and a rug pull can do things those hours
+never did. It's a filter, not a prediction.
+
+Settings: the `timemachine:` section of `config.yaml` (`mode: info` shows
+the odds without ever skipping a trade).
+
+## Starting the paper account over
+
+- Server: `scanner reset-account` (add `--keep-learning` to keep what the bot learned)
+- Windows: double-click `reset-account.bat`
+
+The balance goes back to $50. Old trades are **archived, not deleted**, and a
+backup of the database is saved first (`data/backup-….db`). They no longer
+count toward the balance, the loss limit, the charts, the report (use
+`report --all` to include them) or the learner. Without `--keep-learning`,
+learned levels and pattern penalties are cleared too, so learning starts
+fresh from the new trades.
+
 ## Scheduled summaries (Telegram)
 
 On top of instant alerts, the scanner sends regular updates:
 
 - **Hourly digest:** the top 5 tokens right now, with score, safety, 1h/5m
   change, liquidity, risk and a chart link, even if none crossed the alert
-  threshold. They're watch-list ideas, not alerts.
+  threshold. They're watch-list ideas, not alerts. It also shows **why
+  there were no trades**: how many tokens the last scan saw, how many passed
+  the filters and safety checks, how many scored 60+ and 78+, and the
+  reasons tokens that scored high enough still weren't traded (loss limit,
+  learned caution, Time Machine, ...).
 - **Paper-trade chart every 2 hours:** an image of today's results. The top
   panel shows your running profit/loss in dollars; the bottom panel shows
   each finished trade as a win (blue) or loss (red). The caption gives net
@@ -398,6 +442,7 @@ laptop at all.
 | `scanner report` | Paper-trading report |
 | `scanner review` | What the bot has learned + the latest trade reviews |
 | `scanner learn-now` | Re-analyse every trade right now |
+| `scanner reset-account` | Start the paper account over at $50 |
 | `scanner edit-config` | Change settings, then restart automatically |
 | `scanner telegram-login` | One-time login for Telegram channel reading |
 | `scanner update` | Get the latest version |

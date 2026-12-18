@@ -339,13 +339,27 @@ class AlertSender:
         return results
 
 
+KEY_SKIPS = "skip_reasons"
+
+
+def skip_key(reason: str) -> str:
+    """Group skip reasons: drop the numbers that differ token to token."""
+    if reason.startswith("score "):
+        return "score below the trade minimum"
+    if reason.startswith("learned caution"):
+        return "learned caution (a losing pattern)"
+    if reason.startswith("time machine"):
+        return "time machine: replays lost money"
+    return re.sub(r"\s*\(.*\)", "", reason).strip()
+
+
 # --------------------------------------------------------------------------
 # deciding what to alert on
 # --------------------------------------------------------------------------
 
 class AlertManager:
     def __init__(self, cfg: Config, storage: Storage, http: HttpClient, dry_run: bool,
-                 safety_checker=None):
+                 safety_checker=None, geckoterminal=None):
         self.cfg = cfg
         self.storage = storage
         self.sender = AlertSender(cfg, http, dry_run)
@@ -353,6 +367,24 @@ class AlertManager:
         self.safety_checker = safety_checker
         from .strategy import Strategy
         self.strategy = Strategy(cfg, storage) if cfg.strategy.enabled else None
+        from .timemachine import TimeMachine
+        self.timemachine = (TimeMachine(cfg, geckoterminal)
+                            if cfg.timemachine.enabled and geckoterminal is not None else None)
+
+    def _skip(self, row: ScanRow, reason: str) -> None:
+        """Remember why a token wasn't traded (one entry per token and reason),
+        for the 'why no trades' line in the hourly digest."""
+        log.info("Strategy skipped %s %s: %s", row.snap.chain, row.snap.symbol, reason)
+        key = skip_key(reason)
+        try:
+            data = json.loads(self.storage.get_value(KEY_SKIPS) or "{}")
+        except ValueError:
+            data = {}
+        tokens = data.setdefault(key, [])
+        token = f"{row.snap.chain}:{row.snap.token_address}"
+        if token not in tokens and len(tokens) < 500:
+            tokens.append(token)
+            self.storage.set_value(KEY_SKIPS, json.dumps(data))
 
     def eligible(self, row: ScanRow, now: float) -> str | None:
         """None if the row should alert, else the reason it shouldn't."""
@@ -382,6 +414,8 @@ class AlertManager:
         ready = [r for r in rows if self.eligible(r, now) is None]
         ready.sort(key=lambda r: r.composite.score, reverse=True)
         state = None
+        if self.timemachine is not None:
+            self.timemachine.new_scan()
         if self.strategy is not None:
             state = self.strategy.state(now)
             if state.limit_hit:
@@ -398,16 +432,30 @@ class AlertManager:
                 decision = self.strategy.decide(
                     row, state, lambda size: trade_cost_pct(self.cfg.trade, size, liq), now)
                 if not decision.ok:
-                    log.info("Strategy skipped %s %s: %s", row.snap.chain, row.snap.symbol, decision.reason)
+                    self._skip(row, decision.reason)
                     continue
                 trade = suggest_trade(row.snap, self.cfg.trade, decision.position_usd,
                                       decision.take_profit_pct, decision.stop_loss_pct)
                 if trade is None:
                     continue
+                tm = None
+                if self.timemachine is not None:
+                    tm = self.timemachine.check(row.snap, decision.take_profit_pct,
+                                                decision.stop_loss_pct, trade.cost_pct, now)
+                    if self.timemachine.blocks(tm):
+                        self._skip(row, f"time machine: replays averaged {tm.expected_pct:+.1f}% "
+                                        f"(target first {tm.tp_first:.0f}%, stop first {tm.sl_first:.0f}%)")
+                        continue
+                    if decision.features is not None:
+                        decision.features.update(
+                            tm_ok=tm.ok, tm_expected=round(tm.expected_pct, 2) if tm.ok else None,
+                            tm_tp_first=round(tm.tp_first, 1) if tm.ok else None)
                 self.strategy.register(state, row, decision, trade.cost_pct)
                 account_line = self.strategy.status_line(state)
                 if decision.learn_note:
                     account_line += f"\n🧠 {decision.learn_note}"
+                if tm is not None:
+                    account_line += f"\n⏳ {tm.short()}"
                 extra = dict(strategy_trade=1, trail_pct=self.cfg.strategy.runner_trail_pct,
                              runner_hold_hours=self.cfg.strategy.runner_max_hold_hours,
                              features=json.dumps(decision.features), learn_adjust=decision.learn_adjust)

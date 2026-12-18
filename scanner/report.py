@@ -263,6 +263,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--days", type=float, help="only include alerts from the last N days")
     parser.add_argument("--live-only", action="store_true",
                         help="leave out alerts created in --dry-run mode")
+    parser.add_argument("--all", action="store_true",
+                        help="include alerts from before the last paper-account reset")
     parser.add_argument("--config", help="path to config.yaml")
     args = parser.parse_args(argv)
     try:
@@ -276,6 +278,9 @@ def main(argv: list[str] | None = None) -> int:
     storage = Storage(cfg.storage.database_path)
     try:
         since = time.time() - args.days * 86400 if args.days else 0
+        if not args.all:
+            from .account import account_start
+            since = max(since, account_start(storage))
         rows = storage.alerts_with_outcomes(since)
         if args.live_only:
             rows = [r for r in rows if not r["dry_run"]]

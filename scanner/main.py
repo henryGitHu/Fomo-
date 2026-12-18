@@ -66,7 +66,7 @@ class Scanner:
         self.dexscreener = DexScreener(cfg, http) if cfg.dexscreener.enabled else None
         self.geckoterminal = GeckoTerminal(cfg, http) if cfg.geckoterminal.enabled else None
         self.safety = SafetyChecker(cfg, storage, http) if cfg.safety.enabled else None
-        self.alerts = AlertManager(cfg, storage, http, dry_run, self.safety)
+        self.alerts = AlertManager(cfg, storage, http, dry_run, self.safety, self.geckoterminal)
         self.tracker = Tracker(cfg, storage, self.dexscreener)
         self.summaries = Summaries(cfg, storage, self.alerts.sender)
         self.learner = Learner(cfg, storage)

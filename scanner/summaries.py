@@ -15,7 +15,9 @@ import logging
 import time
 from datetime import datetime
 
-from .alerts import AlertSender, _money, _pct
+import json
+
+from .alerts import KEY_SKIPS, AlertSender, _money, _pct
 from .charts import render_pnl_chart
 from .config import PROJECT_ROOT, Config
 from .models import ScanRow
@@ -67,6 +69,11 @@ class Summaries:
                 f"{s.weekly_target_min_pct:g}-{s.weekly_target_max_pct:g}% · {goal}",
                 f"Open trades {st.open_count}/{s.max_open_trades} · high-risk trades left today {st.high_allowance}"]
 
+    def _since(self) -> float:
+        """Trades from before a paper-account reset don't count."""
+        from .account import account_start
+        return account_start(self.storage)
+
     def lessons(self, now: float) -> str | None:
         if not (self.cfg.learning.enabled and self.cfg.strategy.enabled):
             return None
@@ -86,6 +93,7 @@ class Summaries:
         if s.digest and self._due(KEY_DIGEST, s.digest_every_minutes * 60, now):
             self.sender.send(self.digest_text(rows, now), label="HOURLY DIGEST")
             self.storage.set_value(KEY_DIGEST, str(now))
+            self.storage.set_value(KEY_SKIPS, "{}")             # start counting the next period
             sent.append("digest")
         if s.pnl_chart and s.pnl_daily_time:
             today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
@@ -129,8 +137,9 @@ class Summaries:
             social = f" · buzz {r.social.score:.0f}" if r.social is not None else ""
             lines.append(f"    1h {_pct(s.price_change_h1)} · 5m {_pct(s.price_change_m5)} · "
                          f"liq {_money(s.liquidity_usd)} · risk {r.composite.risk}{social}{link}")
+        lines += [""] + self.funnel_lines(rows, threshold)
         alerts = self.storage.alerts_since(now - self.cfg.summaries.digest_every_minutes * 60)
-        open_trades = sum(1 for r in self.storage.alerts_with_outcomes(now - 5 * 3600)
+        open_trades = sum(1 for r in self.storage.alerts_with_outcomes(max(now - 5 * 3600, self._since()))
                           if r["hit"] in STILL_OPEN)
         lines += ["", f"Alerts in this period: {alerts} · Paper trades still open: {open_trades}"]
         acct = self.account_lines(now)
@@ -138,11 +147,35 @@ class Summaries:
             lines += [""] + acct
         return "\n".join(lines)
 
+    def funnel_lines(self, rows: list[ScanRow], trade_min: float) -> list[str]:
+        """Where tokens dropped out in the latest scan, and why tokens that
+        scored well enough still weren't traded this period."""
+        passed = [r for r in rows if r.filters.passed]
+        checked = [r for r in passed if r.safety is not None]
+        failed = sum(1 for r in checked if r.safety.status == STATUS_FAIL)
+        scored = [r for r in checked if r.safety.status != STATUS_FAIL and r.composite is not None]
+        alert_min = self.cfg.alerts.score_threshold
+        n_alert = sum(1 for r in scored if r.composite.score >= alert_min)
+        n_trade = sum(1 for r in scored if r.composite.score >= trade_min)
+        best = max((r.composite.score for r in scored), default=None)
+        out = [f"🔎 <b>Latest scan:</b> {len(rows)} tokens · {len(passed)} passed filters · "
+               f"{len(checked)} safety-checked ({failed} failed) · {n_alert} scored {alert_min:.0f}+ · "
+               f"<b>{n_trade} scored {trade_min:.0f}+</b>"
+               + (f" · best {best:.0f}" if best is not None else "")]
+        try:
+            skips = json.loads(self.storage.get_value(KEY_SKIPS) or "{}")
+        except ValueError:
+            skips = {}
+        if skips:
+            parts = sorted(((len(v), k) for k, v in skips.items() if v), reverse=True)
+            out.append("Not traded this period: " + " · ".join(f"{html.escape(k)} ({n})" for n, k in parts[:5]))
+        return out
+
     # ------------------------------------------------------------------ P&L chart
     def pnl_today(self, now: float):
         """Finished paper trades that closed today, oldest first."""
         start = _midnight(now)
-        rows = self.storage.alerts_with_outcomes(start - 6 * 3600)
+        rows = self.storage.alerts_with_outcomes(max(start - 6 * 3600, self._since()))
         done = [r for r in rows if r["hit"] in FINISHED and r["net_return_pct"] is not None
                 and r["hit_ts"] and start <= r["hit_ts"] <= now]
         done.sort(key=lambda r: r["hit_ts"])
@@ -158,7 +191,7 @@ class Summaries:
         wins = sum(1 for _, v, _ in trades if v > 0)
         losses = len(trades) - wins
         when = "end of day" if end_of_day else f"today so far ({datetime.fromtimestamp(now):%H:%M})"
-        all_rows = [r for r in self.storage.alerts_with_outcomes(0)
+        all_rows = [r for r in self.storage.alerts_with_outcomes(self._since())
                     if r["hit"] in FINISHED and r["net_return_pct"] is not None]
         all_total = sum((r["net_return_pct"] / 100) * (r["position_usd"] or 0) for r in all_rows)
 

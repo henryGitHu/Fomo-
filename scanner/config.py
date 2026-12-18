@@ -211,6 +211,18 @@ class LearningSettings:
 
 
 @dataclass
+class TimeMachineSettings:
+    enabled: bool = True
+    mode: str = "gate"                  # gate = skip trades whose replays lose, info = only show
+    replays: int = 2000
+    lookback_hours: float = 24
+    min_history_bars: int = 24          # 2 hours of 5-minute candles
+    min_expected_pct: float = 0.0
+    max_checks_per_scan: int = 4
+    seed: int = 19
+
+
+@dataclass
 class TradeSettings:
     position_usd: float
     take_profit_pct: float
@@ -279,6 +291,7 @@ class Config:
     logging: LoggingSettings
     secrets: dict[str, str | None] = field(default_factory=dict)
     learning: LearningSettings = field(default_factory=LearningSettings)
+    timemachine: TimeMachineSettings = field(default_factory=TimeMachineSettings)
 
     @property
     def enabled_chains(self) -> list[Chain]:
@@ -621,6 +634,7 @@ def load_config(config_path: Path | str | None = None,
         secrets=secrets,
     )
     cfg.learning = _learning(raw)
+    cfg.timemachine = _timemachine(raw)
     if not cfg.dexscreener.enabled and not cfg.geckoterminal.enabled:
         raise ConfigError("Both DexScreener and GeckoTerminal are disabled - enable at least one.")
     return cfg
@@ -659,3 +673,29 @@ def _learning(raw: dict) -> LearningSettings:
     if out.tp_min_pct > out.tp_max_pct or out.sl_min_pct > out.sl_max_pct:
         raise ConfigError("In 'learning:', each *_min_pct must be no bigger than its *_max_pct.")
     return out
+
+
+def _timemachine(raw: dict) -> TimeMachineSettings:
+    """The timemachine: section is optional (older config files don't have it)."""
+    sec = raw.get("timemachine")
+    if sec is None:
+        return TimeMachineSettings()
+    if not isinstance(sec, dict):
+        raise ConfigError("'timemachine:' in config.yaml should contain indented settings.")
+    d = TimeMachineSettings()
+
+    def opt(key, kind, **kw):
+        return _get(sec, "timemachine", key, kind, **kw) if key in sec else getattr(d, key)
+
+    mode = str(opt("mode", str)).strip().lower()
+    if mode not in ("gate", "info"):
+        raise ConfigError(f"'timemachine.mode' must be gate or info (got {mode!r}).")
+    return TimeMachineSettings(
+        enabled=opt("enabled", bool), mode=mode,
+        replays=opt("replays", int, minimum=100, maximum=20000),
+        lookback_hours=opt("lookback_hours", float, minimum=2, maximum=80),
+        min_history_bars=opt("min_history_bars", int, minimum=6, maximum=900),
+        min_expected_pct=opt("min_expected_pct", float, minimum=-20, maximum=20),
+        max_checks_per_scan=opt("max_checks_per_scan", int, minimum=1, maximum=20),
+        seed=opt("seed", int, minimum=0),
+    )

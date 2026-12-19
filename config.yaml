@@ -84,6 +84,9 @@ scan:
   # the trending/boosted lists. This builds the price/volume history
   # that the momentum score needs to spot acceleration.
   candidate_memory_minutes: 120
+  # Between scans, re-check the price of OPEN paper trades this often
+  # (seconds), so stops and targets are noticed quickly. 0 = off.
+  fast_check_seconds: 20
 
 
 # ---------------------------------------------------------------------
@@ -411,6 +414,33 @@ strategy:
     # A runner is closed after this many hours at the latest.
     max_hold_hours: 12
 
+  # HOW TO ENTER once a token qualifies. The strategy lab (lab: below)
+  # tests all three and, in auto mode, switches to the one that works.
+  #   now      - buy at the signal (chasing the move)
+  #   pullback - wait for a small dip from the high, don't buy the spike
+  #   confirm  - buy a few minutes later only if it's still above the signal price
+  entry:
+    mode: now
+    pullback_dip_pct: 3          # buy after a dip of at least this much from the high...
+    pullback_max_dip_pct: 10     # ...but skip it if it falls more than this (falling knife)
+    pullback_window_minutes: 20  # give up if no pullback within this time
+    confirm_after_minutes: 3
+    confirm_window_minutes: 15
+
+  # HOW TO SET THE STOP AND TARGET.
+  #   fixed      - from the risk rating (levels above, or what learning found)
+  #   volatility - stop = vol_stop_mult x the coin's typical 5-minute move,
+  #                target = vol_reward_risk x the stop. Wild coins get wider
+  #                stops, calm coins tighter ones.
+  exits:
+    mode: fixed
+    vol_stop_mult: 2.5
+    vol_reward_risk: 1.6
+    min_stop_pct: 4
+    max_stop_pct: 15
+    min_target_pct: 5
+    max_target_pct: 30
+
   # RULE: after taking profit on a token, only buy it again on a strong
   # fresh setup.
   reentry:
@@ -459,6 +489,46 @@ learning:
   # Telegram: a short review of each trade when it closes.
   send_trade_reviews: true
   # Telegram: a message whenever the bot changes what it does.
+  send_updates: true
+
+
+# ---------------------------------------------------------------------
+# STRATEGY LAB - tests trading setups on the data the scanner already
+# saved, honestly, before they're used. Every few hours it rebuilds every
+# moment a token qualified over the last N days, simulates $10 trades for
+# each setup (minimum score x entry style x exit style) with real recorded
+# prices and costs, and scores them: average per trade with a 95% range,
+# win rate, profit factor, worst drawdown, and whether it made money in
+# each time period separately. A walk-forward test checks that picking the
+# best setup also works on data it hadn't seen.
+# In auto mode the live paper trading switches to the best PROVEN or
+# PROMISING setup, and pauses new trades if the current setup is clearly
+# losing and nothing better has proven itself. Your min_trade_score,
+# safety checks, loss limit and trade size are never loosened.
+# ---------------------------------------------------------------------
+lab:
+  enabled: true
+  # auto = switch the live paper setup to what tests best. suggest = only tell you.
+  mode: auto
+  run_every_hours: 6
+  # How many days of saved data to test on (data is kept 14 days).
+  days: 14
+  # Trades a setup needs before it can be judged.
+  min_trades: 30
+  # Time periods for the consistency and walk-forward checks.
+  folds: 4
+  # Setups to test. Scores below min_trade_score are tested for
+  # information only and never used live.
+  thresholds: [70, 75, 78, 82, 86, 90]
+  entries: [now, pullback, confirm]
+  exits: [fixed, volatility]
+  # Tokens scoring at least this keep being priced for 4.5 hours, so the
+  # lab can see how a trade on them would have ended.
+  watch_min_score: 65
+  # Pause new paper trades when the current setup is clearly losing and
+  # no other setup has proven itself (resumes automatically).
+  pause_when_all_losing: true
+  # Telegram message when the lab switches setup, pauses or resumes.
   send_updates: true
 
 

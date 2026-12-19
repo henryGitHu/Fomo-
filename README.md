@@ -38,7 +38,9 @@ Right now, every scan does this:
 8. **Paper-trades every alert.** It follows the price for 4 hours and records
    whether the suggested take-profit or stop-loss would have hit first, and
    the result after costs. `report.bat` sums it all up.
-9. **Learns from every trade.** Each closed trade gets a review (what went
+9. **Tests its own strategy.** The strategy lab replays saved data to find
+   which entry/exit setup really makes money and switches to it (below).
+10. **Learns from every trade.** Each closed trade gets a review (what went
    well, what went wrong, the lesson), and every 6 hours the bot re-analyses
    all past trades to tune its exits and avoid entry patterns that keep
    losing. See "Self-learning" below.
@@ -327,6 +329,67 @@ for 12–20 trades, changes in small steps and checks that an improvement
 holds in both older and newer trades. Past results never guarantee the
 next trade.
 
+## Strategy lab (test setups honestly before using them)
+
+The scanner already saves a snapshot of every token it watches, about every
+90 seconds, for 14 days. Every 6 hours the strategy lab replays that
+history to find out **which way of trading would actually have made
+money**:
+
+1. It rebuilds every moment a token qualified (the same score the bot would
+   have given then).
+2. It tests every **setup**: minimum score (70, 75, 78, 82, 86, 90) ×
+   entry style × exit style.
+   - **Entries:** *buy at signal* (what the bot did so far), *wait for a
+     pullback* (buy a 3–10% dip from the high within 20 minutes, don't chase
+     the spike), *wait for confirmation* (buy 3+ minutes later only if it's
+     still above the signal price).
+   - **Exits:** *fixed* (from the risk rating) or *volatility* (stop = 2.5×
+     the coin's typical 5-minute move, target = 1.6× the stop, so wild coins
+     get wider stops).
+3. Each signal becomes a simulated $10 trade with the real recorded prices
+   after it, the same 4-hour exit rules and estimated fees + slippage.
+4. It scores each setup honestly: average per trade **with a 95% range**,
+   win rate, profit factor, worst drawdown, and whether it made money in
+   each of 4 time periods separately. Verdicts: **PROVEN**, **PROMISING**,
+   **UNCLEAR**, **LOSING** or too few trades (30 needed).
+5. **Walk-forward check:** for each period it picks the best setup using only
+   the data *before* it, then measures that pick on the period it hadn't
+   seen. If picking doesn't work on unseen data, no setup is trusted.
+
+In `mode: auto` the live paper trading **switches to the best PROVEN or
+PROMISING setup** that passes the walk-forward check, and Telegram tells
+you why ("🧪 Strategy lab: switched to …"). If the current setup is clearly
+**LOSING** and nothing better has proven itself, **new paper trades pause**
+until something does. Your minimum score (78), safety checks, loss limit
+and trade size are never loosened: lower scores are tested for information
+only.
+
+Also new:
+- **Faster exits:** open paper trades are re-priced every 20 seconds between
+  scans, so stops and targets are noticed quickly.
+- **The lab's watch list:** every token that scores 65+ keeps being priced
+  for 4.5 hours, so the lab can see how trades on it would have ended.
+
+See the results any time:
+
+- Server: `scanner lab` (runs it now; `--no-apply` = test only). The first run
+  on a full database takes a minute or two.
+- Windows: double-click `lab.bat`
+- `scanner report` also shows the top setups, and the hourly digest shows the
+  setup in use.
+
+Settings: `lab:` in `config.yaml`; the entry and exit styles are under
+`strategy: entry:` and `strategy: exits:`. `mode: suggest` makes the lab
+only tell you what it would change.
+
+Honest limits: prices are every ~90 seconds in the saved data; trades whose
+price data stopped early are left out; Telegram buzz isn't replayed; the
+account rules (5 open trades, daily loss limit) are left out so each
+setup's own edge is measured. Testing 36 setups means the best one looks
+good partly by luck, which is exactly what the walk-forward check guards
+against.
+
 ## Time Machine (replay each trade before taking it)
 
 Before each paper trade, the bot replays it **2,000 times** from the
@@ -443,6 +506,7 @@ laptop at all.
 | `scanner review` | What the bot has learned + the latest trade reviews |
 | `scanner learn-now` | Re-analyse every trade right now |
 | `scanner reset-account` | Start the paper account over at $50 |
+| `scanner lab` | Strategy lab: test every setup on saved data now |
 | `scanner edit-config` | Change settings, then restart automatically |
 | `scanner telegram-login` | One-time login for Telegram channel reading |
 | `scanner update` | Get the latest version |

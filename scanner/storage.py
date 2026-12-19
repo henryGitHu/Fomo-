@@ -150,6 +150,43 @@ CREATE TABLE IF NOT EXISTS trade_reviews (
     sent            INTEGER DEFAULT 0
 );
 
+-- Strategy lab: every moment a token qualified (score >= lab.watch_min_score,
+-- filters passed, safety not failed), rebuilt from the stored snapshots.
+CREATE TABLE IF NOT EXISTS lab_signals (
+    chain          TEXT NOT NULL,
+    token_address  TEXT NOT NULL,
+    ts             REAL NOT NULL,
+    price_usd      REAL NOT NULL,
+    score          REAL NOT NULL,
+    risk           TEXT,
+    liquidity_usd  REAL,
+    vol_pct        REAL,               -- typical 5-minute move (percent), NULL if too little history
+    PRIMARY KEY (chain, token_address, ts)
+);
+CREATE INDEX IF NOT EXISTS idx_lab_signals_ts ON lab_signals (ts);
+
+-- Tokens the lab keeps pricing for 4.5 hours after they qualified, so it
+-- can see how a trade would have ended.
+CREATE TABLE IF NOT EXISTS lab_watch (
+    chain          TEXT NOT NULL,
+    token_address  TEXT NOT NULL,
+    until          REAL NOT NULL,
+    PRIMARY KEY (chain, token_address)
+);
+
+-- Live trades waiting for their entry (pullback / confirm modes).
+CREATE TABLE IF NOT EXISTS pending_entries (
+    chain          TEXT NOT NULL,
+    token_address  TEXT NOT NULL,
+    mode           TEXT NOT NULL,
+    signal_ts      REAL NOT NULL,
+    signal_price   REAL NOT NULL,
+    high_price     REAL NOT NULL,
+    score          REAL NOT NULL,
+    expires        REAL NOT NULL,
+    PRIMARY KEY (chain, token_address)
+);
+
 -- Every change the learner made (or suggested), with the reason.
 CREATE TABLE IF NOT EXISTS learning_log (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -246,6 +283,8 @@ class Storage:
     def prune_snapshots(self, older_than: float) -> int:
         cur = self.conn.execute("DELETE FROM snapshots WHERE ts < ?", (older_than,))
         self.conn.execute("DELETE FROM safety_checks WHERE ts < ?", (older_than,))
+        self.conn.execute("DELETE FROM lab_signals WHERE ts < ?", (older_than,))
+        self.conn.execute("DELETE FROM lab_watch WHERE until < ?", (time.time(),))
         return cur.rowcount
 
     # ------------------------------------------------------------------ safety
@@ -428,3 +467,59 @@ class Storage:
     def learning_log(self, limit: int = 20) -> list[sqlite3.Row]:
         return self.conn.execute("SELECT * FROM learning_log ORDER BY ts DESC, id DESC LIMIT ?",
                                  (limit,)).fetchall()
+
+    # ------------------------------------------------------------------ strategy lab
+    def safety_history(self, chain: str, address: str) -> list:
+        """All stored safety results for a token, oldest first."""
+        from .safety import SafetyResult
+        rows = self.conn.execute(
+            "SELECT ts, status, details FROM safety_checks WHERE chain = ? AND token_address = ? ORDER BY ts",
+            (chain, address)).fetchall()
+        return [SafetyResult.from_json(r["status"], r["details"], r["ts"]) for r in rows]
+
+    def price_series(self, chain: str, address: str, start: float = 0,
+                     end: float = 1e18) -> list[tuple[float, float]]:
+        rows = self.conn.execute(
+            """SELECT ts, price_usd FROM snapshots WHERE chain = ? AND token_address = ?
+               AND ts >= ? AND ts <= ? AND price_usd > 0 ORDER BY ts""",
+            (chain, address, start, end)).fetchall()
+        return [(r[0], r[1]) for r in rows]
+
+    def add_lab_signals(self, rows: list[tuple]) -> None:
+        self.conn.executemany(
+            """INSERT OR REPLACE INTO lab_signals
+               (chain, token_address, ts, price_usd, score, risk, liquidity_usd, vol_pct)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""", rows)
+
+    def lab_signals(self, since: float) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM lab_signals WHERE ts >= ? ORDER BY chain, token_address, ts",
+                                 (since,)).fetchall()
+
+    def watch_tokens(self, items: list[tuple[str, str]], until: float) -> None:
+        self.conn.executemany(
+            """INSERT INTO lab_watch (chain, token_address, until) VALUES (?, ?, ?)
+               ON CONFLICT(chain, token_address) DO UPDATE SET until = MAX(until, excluded.until)""",
+            [(c, a, until) for c, a in items])
+
+    def watched_tokens(self, now: float) -> list[tuple[str, str]]:
+        return [(r[0], r[1]) for r in self.conn.execute(
+            "SELECT chain, token_address FROM lab_watch WHERE until >= ?", (now,))]
+
+    # ------------------------------------------------------------------ pending entries
+    def pending_entries(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM pending_entries ORDER BY signal_ts").fetchall()
+
+    def add_pending_entry(self, **values) -> None:
+        cols = list(values)
+        self.conn.execute(
+            f"INSERT OR REPLACE INTO pending_entries ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+            [values[c] for c in cols])
+        self.conn.commit()
+
+    def update_pending_high(self, chain: str, address: str, high: float) -> None:
+        self.conn.execute("UPDATE pending_entries SET high_price = ? WHERE chain = ? AND token_address = ?",
+                          (high, chain, address))
+
+    def drop_pending_entry(self, chain: str, address: str) -> None:
+        self.conn.execute("DELETE FROM pending_entries WHERE chain = ? AND token_address = ?", (chain, address))
+        self.conn.commit()

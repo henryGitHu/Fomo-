@@ -164,10 +164,12 @@ class Tracker:
         """Fetch fresh prices for live alerts and re-evaluate. Returns # evaluated."""
         now = now or time.time()
         alerts = self.storage.alerts_to_track(since=now - self._max_window())
-        if not alerts:
-            return 0
         live = [a for a in alerts if self._needs_prices(a, now)]
         self._fetch_prices(live, now)
+        self._fetch_watched({(a["chain"], a["token_address"]) for a in live}, now)
+        if not alerts:
+            self.storage.commit()
+            return 0
         for a in alerts:
             obs = self.storage.price_observations(a["id"], a["chain"], a["token_address"],
                                                   a["ts"], a["ts"] + self._max_window())
@@ -185,6 +187,50 @@ class Tracker:
             self.storage.save_outcome(a["id"], **fields)
         self.storage.commit()
         return len(alerts)
+
+    def quick_update(self, now: float | None = None) -> int:
+        """Between scans: fresh prices for OPEN paper trades only, so stops and
+        targets are noticed within seconds instead of at the next scan."""
+        now = now or time.time()
+        alerts = [a for a in self.storage.alerts_to_track(since=now - self._max_window())
+                  if _col(a, "cur_hit") in STILL_OPEN and now - a["ts"] <= self._max_window()]
+        if not alerts:
+            return 0
+        fast = max(5, self.cfg.scan.fast_check_seconds)
+        self._fetch_prices(alerts, now, fresh_within=fast / 2)
+        for a in alerts:
+            obs = self.storage.price_observations(a["id"], a["chain"], a["token_address"],
+                                                  a["ts"], a["ts"] + self._max_window())
+            fields = evaluate(a, obs, now, self.cfg.trade.round_trip_fee_pct)
+            if (fields["hit"] == HIT_TP and _col(a, "strategy_trade") == 1
+                    and _col(a, "runner_state") is None):
+                continue        # target reached: the next full update decides whether it's a runner
+            self.storage.save_outcome(a["id"], **fields)
+        self.storage.commit()
+        return len(alerts)
+
+    def _fetch_watched(self, skip: set, now: float) -> None:
+        """Strategy lab: keep pricing tokens that qualified recently, so the lab
+        can see how a trade on them would have ended."""
+        if self.dexscreener is None or not self.cfg.lab.enabled:
+            return
+        by_chain: dict[str, list[str]] = {}
+        for chain, addr in self.storage.watched_tokens(now):
+            if (chain, addr) in skip or self.storage.recently_snapshotted(chain, addr, now - 60):
+                continue
+            by_chain.setdefault(chain, []).append(addr)
+        for chain, addrs in by_chain.items():
+            try:
+                snaps = self.dexscreener.snapshots(chain, sorted(addrs))
+            except Exception:
+                log.exception("Strategy-lab price lookup failed for %s", chain)
+                continue
+            fresh = []
+            for snap in snaps.values():
+                if snap.price_usd:
+                    snap.ts = now
+                    fresh.append(snap)
+            self.storage.add_snapshots(fresh)
 
     def _needs_prices(self, a, now: float) -> bool:
         if now - a["ts"] > self._max_window():
@@ -218,13 +264,13 @@ class Tracker:
                 and (mom.buy_ratio_m5 or 0) >= 0.55
                 and not mom.giant_candle)
 
-    def _fetch_prices(self, alerts: list[sqlite3.Row], now: float) -> None:
+    def _fetch_prices(self, alerts: list[sqlite3.Row], now: float, fresh_within: float = 60) -> None:
         if self.dexscreener is None or not alerts:
             return
         by_chain: dict[str, list[sqlite3.Row]] = {}
         for a in alerts:
             # Skip tokens the scan just captured - we already have that price.
-            if self.storage.recently_snapshotted(a["chain"], a["token_address"], now - 60):
+            if self.storage.recently_snapshotted(a["chain"], a["token_address"], now - fresh_within):
                 continue
             by_chain.setdefault(a["chain"], []).append(a)
         for chain, items in by_chain.items():

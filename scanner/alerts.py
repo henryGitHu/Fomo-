@@ -413,80 +413,157 @@ class AlertManager:
             return []
         ready = [r for r in rows if self.eligible(r, now) is None]
         ready.sort(key=lambda r: r.composite.score, reverse=True)
-        state = None
         if self.timemachine is not None:
             self.timemachine.new_scan()
-        if self.strategy is not None:
-            state = self.strategy.state(now)
-            if state.limit_hit:
-                self._notify_daily_limit(state, now)
-                return []
-        sent_ids = []
+        if self.strategy is None:
+            return [self._plain_alert(r, now) for r in ready[: self.cfg.alerts.max_alerts_per_scan]]
+
+        state = self.strategy.state(now)
+        if state.limit_hit:
+            self._notify_daily_limit(state, now)
+            return []
+        limit = self.cfg.alerts.max_alerts_per_scan
+        sent_ids: list[int] = []
+        sent_ids += self._fill_pending(rows, state, now, limit)
+        mode = self.strategy.lab.live_variant().entry
+        pending = {(p["chain"], p["token_address"]) for p in self.storage.pending_entries()}
         for row in ready:
-            if len(sent_ids) >= self.cfg.alerts.max_alerts_per_scan:
+            if len(sent_ids) >= limit:
                 break
-            extra = {}
-            account_line = None
-            if self.strategy is not None:
-                liq = row.snap.liquidity_usd
-                decision = self.strategy.decide(
-                    row, state, lambda size: trade_cost_pct(self.cfg.trade, size, liq), now)
-                if not decision.ok:
-                    self._skip(row, decision.reason)
-                    continue
-                trade = suggest_trade(row.snap, self.cfg.trade, decision.position_usd,
-                                      decision.take_profit_pct, decision.stop_loss_pct)
-                if trade is None:
-                    continue
-                tm = None
-                if self.timemachine is not None:
-                    tm = self.timemachine.check(row.snap, decision.take_profit_pct,
-                                                decision.stop_loss_pct, trade.cost_pct, now)
-                    if self.timemachine.blocks(tm):
-                        self._skip(row, f"time machine: replays averaged {tm.expected_pct:+.1f}% "
-                                        f"(target first {tm.tp_first:.0f}%, stop first {tm.sl_first:.0f}%)")
-                        continue
-                    if decision.features is not None:
-                        decision.features.update(
-                            tm_ok=tm.ok, tm_expected=round(tm.expected_pct, 2) if tm.ok else None,
-                            tm_tp_first=round(tm.tp_first, 1) if tm.ok else None)
-                self.strategy.register(state, row, decision, trade.cost_pct)
-                account_line = self.strategy.status_line(state)
-                if decision.learn_note:
-                    account_line += f"\n🧠 {decision.learn_note}"
-                if tm is not None:
-                    account_line += f"\n⏳ {tm.short()}"
-                extra = dict(strategy_trade=1, trail_pct=self.cfg.strategy.runner_trail_pct,
-                             runner_hold_hours=self.cfg.strategy.runner_max_hold_hours,
-                             features=json.dumps(decision.features), learn_adjust=decision.learn_adjust)
-            else:
-                from .learning import features_from_row
-                trade = suggest_trade(row.snap, self.cfg.trade)
-                extra = dict(features=json.dumps(features_from_row(row, now)))
-            text = format_alert(row, trade, self.cfg, account_line)
-            signals = list(row.momentum.signals) + sorted(row.feeds) + [f"safety_{row.safety.status.lower()}"]
-            if row.social is not None and row.social.score >= 50:
-                signals.append("social_buzz")
-            alert_id = self.storage.add_alert(
-                ts=now, chain=row.snap.chain, token_address=row.snap.token_address,
-                symbol=row.snap.symbol, score=row.composite.score,
-                score_breakdown=json.dumps(row.composite.parts), signals=json.dumps(signals),
-                safety_status=row.safety.status, safety_details=row.safety.to_json(),
-                price_usd=row.snap.price_usd,
-                take_profit_usd=trade.take_profit if trade else None,
-                stop_loss_usd=trade.stop_loss if trade else None,
-                position_usd=trade.position_usd if trade else None,
-                est_cost_pct=trade.cost_pct if trade else None,
-                message=text, pair_address=row.snap.pair_address,
-                liquidity_usd=row.snap.liquidity_usd, risk=row.composite.risk,
-                dry_run=int(self.dry_run), **extra,
-            )
-            if self.sender.send(text):
-                self.storage.mark_delivered(alert_id)
-            log.info("ALERT %s %s score=%.0f safety=%s (id %d)", row.snap.chain, row.snap.symbol,
-                     row.composite.score, row.safety.status, alert_id)
-            sent_ids.append(alert_id)
+            key = (row.snap.chain, row.snap.token_address)
+            if mode == "now":
+                alert_id = self._open(row, state, now)
+                if alert_id is not None:
+                    sent_ids.append(alert_id)
+                continue
+            if key in pending:
+                continue
+            pre = self.strategy.decide(row, state, self._cost_fn(row), now)
+            if not pre.ok:
+                self._skip(row, pre.reason)
+                continue
+            e = self.cfg.entry
+            window = e.pullback_window_minutes if mode == "pullback" else e.confirm_window_minutes
+            self.storage.add_pending_entry(
+                chain=key[0], token_address=key[1], mode=mode, signal_ts=now,
+                signal_price=row.snap.price_usd, high_price=row.snap.price_usd,
+                score=row.composite.score, expires=now + window * 60)
+            self._skip(row, "waiting for a pullback" if mode == "pullback" else "waiting for confirmation")
         return sent_ids
+
+    def _cost_fn(self, row: ScanRow):
+        liq = row.snap.liquidity_usd
+        return lambda size: trade_cost_pct(self.cfg.trade, size, liq)
+
+    def _fill_pending(self, rows: list[ScanRow], state, now: float, limit: int) -> list[int]:
+        """Pullback / confirm entries: buy when the entry rule says so (the
+        same rule the strategy lab tests), drop them when the window passes."""
+        from .lab import entry_step
+        by_key = {(r.snap.chain, r.snap.token_address): r for r in rows}
+        ids: list[int] = []
+        for p in self.storage.pending_entries():
+            key = (p["chain"], p["token_address"])
+            row = by_key.get(key)
+            if row is None or not row.snap.price_usd:
+                if now > p["expires"]:
+                    self.storage.drop_pending_entry(*key)
+                continue
+            if row.safety is None or row.safety.status == STATUS_FAIL:
+                self.storage.drop_pending_entry(*key)
+                continue
+            what, val = entry_step(self.cfg, p["mode"], p["signal_ts"], p["signal_price"],
+                                   p["high_price"], now, row.snap.price_usd)
+            if what == "wait":
+                self.storage.update_pending_high(*key, val)
+                continue
+            if what == "fill" and len(ids) >= limit:
+                continue                       # alert limit for this scan reached: try next scan
+            self.storage.drop_pending_entry(*key)
+            if what == "drop":
+                self._skip(row, "no clean pullback in time" if p["mode"] == "pullback"
+                           else "not confirmed in time")
+                continue
+            alert_id = self._open(row, state, now, score_override=p["score"],
+                                  note=f"entered on a {p['mode']} after a score-{p['score']:.0f} signal "
+                                       f"at {_price(p['signal_price'])}")
+            if alert_id is not None:
+                ids.append(alert_id)
+        self.storage.commit()
+        return ids
+
+    def _open(self, row: ScanRow, state, now: float, score_override: float | None = None,
+              note: str = "") -> int | None:
+        """Run the strategy rules on one token and, if they pass, open the paper trade + alert."""
+        vol = None
+        if self.strategy.lab.live_variant().exit == "volatility":
+            from .lab import typical_move
+            series = self.storage.price_series(row.snap.chain, row.snap.token_address, now - 3700, now)
+            vol = typical_move(series + [(now, row.snap.price_usd)], now)
+        decision = self.strategy.decide(row, state, self._cost_fn(row), now,
+                                        score_override=score_override, vol_pct=vol)
+        if not decision.ok:
+            self._skip(row, decision.reason)
+            return None
+        trade = suggest_trade(row.snap, self.cfg.trade, decision.position_usd,
+                              decision.take_profit_pct, decision.stop_loss_pct)
+        if trade is None:
+            return None
+        tm = None
+        if self.timemachine is not None:
+            tm = self.timemachine.check(row.snap, decision.take_profit_pct,
+                                        decision.stop_loss_pct, trade.cost_pct, now)
+            if self.timemachine.blocks(tm):
+                self._skip(row, f"time machine: replays averaged {tm.expected_pct:+.1f}% "
+                                f"(target first {tm.tp_first:.0f}%, stop first {tm.sl_first:.0f}%)")
+                return None
+            if decision.features is not None:
+                decision.features.update(
+                    tm_ok=tm.ok, tm_expected=round(tm.expected_pct, 2) if tm.ok else None,
+                    tm_tp_first=round(tm.tp_first, 1) if tm.ok else None)
+        if decision.features is not None:
+            decision.features.update(vol_pct=vol, entry_mode=self.strategy.lab.live_variant().entry)
+        self.strategy.register(state, row, decision, trade.cost_pct)
+        account_line = self.strategy.status_line(state)
+        if note:
+            account_line += f"\n🧪 {note}"
+        if decision.learn_note:
+            account_line += f"\n🧠 {decision.learn_note}"
+        if tm is not None:
+            account_line += f"\n⏳ {tm.short()}"
+        extra = dict(strategy_trade=1, trail_pct=self.cfg.strategy.runner_trail_pct,
+                     runner_hold_hours=self.cfg.strategy.runner_max_hold_hours,
+                     features=json.dumps(decision.features), learn_adjust=decision.learn_adjust)
+        return self._record(row, trade, account_line, now, extra)
+
+    def _plain_alert(self, row: ScanRow, now: float) -> int:
+        from .learning import features_from_row
+        trade = suggest_trade(row.snap, self.cfg.trade)
+        return self._record(row, trade, None, now, dict(features=json.dumps(features_from_row(row, now))))
+
+    def _record(self, row: ScanRow, trade, account_line, now: float, extra: dict) -> int:
+        text = format_alert(row, trade, self.cfg, account_line)
+        signals = list(row.momentum.signals) + sorted(row.feeds) + [f"safety_{row.safety.status.lower()}"]
+        if row.social is not None and row.social.score >= 50:
+            signals.append("social_buzz")
+        alert_id = self.storage.add_alert(
+            ts=now, chain=row.snap.chain, token_address=row.snap.token_address,
+            symbol=row.snap.symbol, score=row.composite.score,
+            score_breakdown=json.dumps(row.composite.parts), signals=json.dumps(signals),
+            safety_status=row.safety.status, safety_details=row.safety.to_json(),
+            price_usd=row.snap.price_usd,
+            take_profit_usd=trade.take_profit if trade else None,
+            stop_loss_usd=trade.stop_loss if trade else None,
+            position_usd=trade.position_usd if trade else None,
+            est_cost_pct=trade.cost_pct if trade else None,
+            message=text, pair_address=row.snap.pair_address,
+            liquidity_usd=row.snap.liquidity_usd, risk=row.composite.risk,
+            dry_run=int(self.dry_run), **extra,
+        )
+        if self.sender.send(text):
+            self.storage.mark_delivered(alert_id)
+        log.info("ALERT %s %s score=%.0f safety=%s (id %d)", row.snap.chain, row.snap.symbol,
+                 row.composite.score, row.safety.status, alert_id)
+        return alert_id
 
     def _notify_daily_limit(self, state, now: float) -> None:
         """Tell the user once per day that the loss limit stopped new trades."""

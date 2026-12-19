@@ -145,6 +145,11 @@ class Summaries:
         acct = self.account_lines(now)
         if acct:
             lines += [""] + acct
+        if self.cfg.strategy.enabled and self.cfg.lab.enabled:
+            from .lab import Lab
+            lab_line = Lab(self.cfg, self.storage).status_line()
+            if lab_line:
+                lines.append(html.escape(lab_line))
         return "\n".join(lines)
 
     def funnel_lines(self, rows: list[ScanRow], trade_min: float) -> list[str]:

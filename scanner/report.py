@@ -290,6 +290,9 @@ def main(argv: list[str] | None = None) -> int:
                 from .learning import Learner, learning_report
                 Learner(cfg, storage).review_closed(time.time())
                 learning_report(cfg, storage, console, last=5)
+            if cfg.lab.enabled:
+                from .lab import lab_report
+                lab_report(cfg, storage, console, top=8)
         build_report(rows)
     finally:
         storage.close()

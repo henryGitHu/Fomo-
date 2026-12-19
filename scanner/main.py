@@ -29,6 +29,7 @@ from .storage import Storage
 from .summaries import Summaries
 from .tracker import Tracker
 from .learning import Learner
+from .lab import Lab
 
 log = logging.getLogger("scanner")
 
@@ -70,6 +71,7 @@ class Scanner:
         self.tracker = Tracker(cfg, storage, self.dexscreener)
         self.summaries = Summaries(cfg, storage, self.alerts.sender)
         self.learner = Learner(cfg, storage)
+        self.lab = Lab(cfg, storage)
         self.telegram = (TelegramSource(cfg, storage)
                          if cfg.telegram_channels.enabled and cfg.telegram_channels.channels else None)
         self._telegram_tried = False
@@ -166,6 +168,7 @@ class Scanner:
         for r in rows:
             r.composite = composite_score(r.snap, r.momentum, r.safety, self.cfg,
                                           social=r.social.score if r.social else None, now=now)
+        self.watch_for_lab(rows, now)
         try:
             self.alerts.process(rows, now)
         except Exception:  # an alert problem must never stop the scanner
@@ -179,12 +182,38 @@ class Scanner:
         except Exception:
             log.exception("Self-learning update failed")
         try:
+            self.lab.maybe_run(now, self.alerts.sender)
+        except Exception:
+            log.exception("Strategy lab run failed")
+        try:
             self.summaries.maybe_send(rows, now)
         except Exception:
             log.exception("Scheduled summary failed")
         log.info("Scan done: %d candidates discovered, %d snapshots, %d pass filters",
                  len(candidates), len(rows), sum(1 for r in rows if r.filters.passed))
         return rows
+
+    def watch_for_lab(self, rows: list[ScanRow], now: float) -> None:
+        """Tokens that qualified get priced for 4.5 hours, so the strategy lab
+        can later replay how trades on them would have ended."""
+        if not self.cfg.lab.enabled:
+            return
+        from .safety import STATUS_FAIL
+        from .tracker import GRACE, HORIZON
+        keep = [(r.snap.chain, r.snap.token_address) for r in rows
+                if r.filters.passed and r.composite is not None
+                and r.composite.score >= self.cfg.lab.watch_min_score
+                and r.safety is not None and r.safety.status != STATUS_FAIL]
+        if keep:
+            self.storage.watch_tokens(keep, now + HORIZON + GRACE)
+            self.storage.commit()
+
+    def quick_check(self) -> None:
+        """Between scans: re-price open paper trades."""
+        try:
+            self.tracker.quick_update(time.time())
+        except Exception:
+            log.exception("Quick price check failed")
 
     # -------------------------------------------------------------- social
     def social_active(self) -> bool:
@@ -262,7 +291,15 @@ def run(cfg: Config, once: bool, dry_run: bool) -> None:
                 break
             wait = max(5.0, cfg.scan.interval_seconds - (time.time() - started))
             display.console.print(f"[dim]Next scan in {wait:.0f}s...[/dim]")
-            time.sleep(wait)
+            fast = cfg.scan.fast_check_seconds
+            next_scan = time.time() + wait
+            while True:
+                left = next_scan - time.time()
+                if fast <= 0 or left <= fast:
+                    time.sleep(max(0.0, left))
+                    break
+                time.sleep(fast)
+                scanner.quick_check()
     except KeyboardInterrupt:
         display.console.print("\nStopped.")
     finally:

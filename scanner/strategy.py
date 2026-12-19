@@ -116,8 +116,10 @@ class Strategy:
         self.cfg = cfg
         self.s = cfg.strategy
         self.storage = storage
-        from .learning import Learner          # late import: learning uses tracker -> strategy
+        from .learning import Learner          # late imports: these use tracker -> strategy
+        from .lab import Lab
         self.learner = Learner(cfg, storage)
+        self.lab = Lab(cfg, storage)
 
     def level(self, risk: str):
         learned = self.learner.level(risk)
@@ -176,22 +178,28 @@ class Strategy:
             high_allowance=max(0, allowance), open_tokens=open_tokens)
 
     # ------------------------------------------------------------------ rules
-    def decide(self, row, state: AccountState, cost_pct_for, now: float | None = None) -> Decision:
-        """Should this scan row become a paper trade? cost_pct_for(size) -> est. cost %."""
+    def decide(self, row, state: AccountState, cost_pct_for, now: float | None = None,
+               score_override: float | None = None, vol_pct: float | None = None) -> Decision:
+        """Should this scan row become a paper trade? cost_pct_for(size) -> est. cost %.
+        score_override: the score at the signal (pullback / confirm entries).
+        vol_pct: the token's typical 5-minute move, for volatility exits."""
         risk = (row.composite.risk if row.composite else "HIGH").upper()
-        lvl = self.level(risk)
         key = (row.snap.chain, row.snap.token_address)
+        setup = self.lab.live_variant()
+        minimum = max(self.s.min_trade_score, setup.threshold)
 
-        score = row.composite.score if row.composite else 0
-        if score < self.s.min_trade_score:
-            return Decision(False, f"score {score:.0f} is below the {self.s.min_trade_score:.0f} minimum for trades")
+        score = score_override if score_override is not None else (row.composite.score if row.composite else 0)
+        if self.lab.paused():
+            return Decision(False, "paused by the strategy lab (the current setup is losing in testing)")
+        if score < minimum:
+            return Decision(False, f"score {score:.0f} is below the {minimum:.0f} minimum for trades")
         from .learning import features_from_row
         features = features_from_row(row, now or time.time())
-        adj, why = self.learner.adjustment(features)
-        if adj < 0 and score + adj < self.s.min_trade_score:
-            return Decision(False, f"learned caution: {'; '.join(why)} lost money before "
+        adj, caution = self.learner.adjustment(features)
+        if adj < 0 and score + adj < minimum:
+            return Decision(False, f"learned caution: {'; '.join(caution)} lost money before "
                                    f"(score {score:.0f} {adj:+.0f} = {score + adj:.0f}, "
-                                   f"needs {self.s.min_trade_score:.0f})")
+                                   f"needs {minimum:.0f})")
         if state.limit_hit:
             return Decision(False, "daily loss limit reached")
         if key in state.open_tokens:
@@ -203,18 +211,22 @@ class Strategy:
             return Decision(False, "not enough free cash in the paper account")
         if risk == "HIGH" and state.high_allowance <= 0:
             return Decision(False, "no high-risk trades left today")
-        risk_now = state.loss_today + state.open_risk + planned_loss(size, lvl.stop_loss_pct, cost_pct_for(size))
+        from .lab import exit_levels
+        tp, sl, how = exit_levels(self.cfg, setup.exit, risk, vol_pct, self.level(risk))
+        risk_now = state.loss_today + state.open_risk + planned_loss(size, sl, cost_pct_for(size))
         if risk_now > state.daily_limit_usd:
             return Decision(False, f"could break the daily loss limit (${state.daily_limit_usd:.2f})")
-        why = self._reentry_block(row, key)
-        if why:
-            return Decision(False, why)
+        block = self._reentry_block(row, key)
+        if block:
+            return Decision(False, block)
         notes = []
-        if self.is_learned(risk):
-            notes.append(f"learned {risk} levels +{lvl.take_profit_pct:g}% / -{lvl.stop_loss_pct:g}%")
+        if how != "fixed":
+            notes.append(f"stop {how}")
+        elif self.is_learned(risk):
+            notes.append(f"learned {risk} levels +{tp:g}% / -{sl:g}%")
         if adj < 0:
-            notes.append(f"passed learned caution ({'; '.join(why)}: {adj:+.0f} pts)")
-        return Decision(True, "", size, lvl.take_profit_pct, lvl.stop_loss_pct,
+            notes.append(f"passed learned caution ({'; '.join(caution)}: {adj:+.0f} pts)")
+        return Decision(True, "", size, tp, sl,
                         features=features, learn_adjust=adj, learn_note=" · ".join(notes))
 
     def _reentry_block(self, row, key) -> str:

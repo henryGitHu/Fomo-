@@ -51,6 +51,7 @@ class ScanSettings:
     interval_seconds: int
     max_candidates_per_chain: int
     candidate_memory_minutes: int
+    fast_check_seconds: int = 20      # price checks for open paper trades between scans (0 = off)
 
 
 @dataclass
@@ -210,6 +211,49 @@ class LearningSettings:
     send_updates: bool = True
 
 
+ENTRY_MODES = ("now", "pullback", "confirm")
+EXIT_MODES = ("fixed", "volatility")
+
+
+@dataclass
+class EntrySettings:
+    """How a trade is entered once a token qualifies (strategy.entry)."""
+    mode: str = "now"                   # now / pullback / confirm
+    pullback_dip_pct: float = 3.0       # buy after this dip from the high since the signal...
+    pullback_max_dip_pct: float = 10.0  # ...but not a dip bigger than this (falling knife)
+    pullback_window_minutes: float = 20
+    confirm_after_minutes: float = 3    # buy when, this long after the signal, price is still >= signal price
+    confirm_window_minutes: float = 15
+
+
+@dataclass
+class ExitSettings:
+    """How take-profit / stop-loss are set (strategy.exits)."""
+    mode: str = "fixed"                 # fixed = per risk level; volatility = from the coin's normal swings
+    vol_stop_mult: float = 2.5          # stop = this x the typical 5-minute move
+    vol_reward_risk: float = 1.6        # target = this x the stop
+    min_stop_pct: float = 4.0
+    max_stop_pct: float = 15.0
+    min_target_pct: float = 5.0
+    max_target_pct: float = 30.0
+
+
+@dataclass
+class LabSettings:
+    enabled: bool = True
+    mode: str = "auto"                  # auto = switch the live setup to what tests best; suggest = only tell you
+    run_every_hours: float = 6
+    days: float = 14
+    min_trades: int = 30
+    folds: int = 4
+    thresholds: list = field(default_factory=lambda: [70, 75, 78, 82, 86, 90])
+    entries: list = field(default_factory=lambda: list(ENTRY_MODES))
+    exits: list = field(default_factory=lambda: list(EXIT_MODES))
+    watch_min_score: float = 65
+    pause_when_all_losing: bool = True
+    send_updates: bool = True
+
+
 @dataclass
 class TimeMachineSettings:
     enabled: bool = True
@@ -292,6 +336,9 @@ class Config:
     secrets: dict[str, str | None] = field(default_factory=dict)
     learning: LearningSettings = field(default_factory=LearningSettings)
     timemachine: TimeMachineSettings = field(default_factory=TimeMachineSettings)
+    entry: EntrySettings = field(default_factory=EntrySettings)
+    exits: ExitSettings = field(default_factory=ExitSettings)
+    lab: LabSettings = field(default_factory=LabSettings)
 
     @property
     def enabled_chains(self) -> list[Chain]:
@@ -343,6 +390,10 @@ def _get(sec: dict, path: str, key: str, kind: type, *, minimum: float | None = 
         if not isinstance(value, str):
             raise ConfigError(f"'{path}.{key}' must be text (got {value!r}).")
         return value.strip()
+    if kind is list:
+        if not isinstance(value, list):
+            raise ConfigError(f"'{path}.{key}' must be a list like [a, b] (got {value!r}).")
+        return value
     raise TypeError(kind)
 
 
@@ -487,6 +538,8 @@ def load_config(config_path: Path | str | None = None,
             interval_seconds=_get(scan, "scan", "interval_seconds", int, minimum=10),
             max_candidates_per_chain=_get(scan, "scan", "max_candidates_per_chain", int, minimum=1, maximum=500),
             candidate_memory_minutes=_get(scan, "scan", "candidate_memory_minutes", int, minimum=0),
+            fast_check_seconds=(_get(scan, "scan", "fast_check_seconds", int, minimum=0, maximum=600)
+                                if "fast_check_seconds" in scan else 20),
         ),
         dexscreener=DexScreenerSettings(
             enabled=_get(ds, "sources.dexscreener", "enabled", bool),
@@ -635,6 +688,8 @@ def load_config(config_path: Path | str | None = None,
     )
     cfg.learning = _learning(raw)
     cfg.timemachine = _timemachine(raw)
+    cfg.entry, cfg.exits = _entry_exits(raw.get("strategy") or {})
+    cfg.lab = _lab(raw)
     if not cfg.dexscreener.enabled and not cfg.geckoterminal.enabled:
         raise ConfigError("Both DexScreener and GeckoTerminal are disabled - enable at least one.")
     return cfg
@@ -698,4 +753,77 @@ def _timemachine(raw: dict) -> TimeMachineSettings:
         min_expected_pct=opt("min_expected_pct", float, minimum=-20, maximum=20),
         max_checks_per_scan=opt("max_checks_per_scan", int, minimum=1, maximum=20),
         seed=opt("seed", int, minimum=0),
+    )
+
+
+def _optional(sec, path: str, defaults):
+    """Read an optional settings block: missing keys keep their defaults."""
+    if sec is None:
+        return lambda key, kind, **kw: getattr(defaults, key)
+    if not isinstance(sec, dict):
+        raise ConfigError(f"'{path}:' in config.yaml should contain indented settings.")
+    return lambda key, kind, **kw: (_get(sec, path, key, kind, **kw) if key in sec
+                                    else getattr(defaults, key))
+
+
+def _choice(value, path: str, allowed) -> str:
+    v = str(value).strip().lower()
+    if v not in allowed:
+        raise ConfigError(f"'{path}' must be one of: {', '.join(allowed)} (got {value!r}).")
+    return v
+
+
+def _entry_exits(stg: dict) -> tuple[EntrySettings, ExitSettings]:
+    e = _optional(stg.get("entry"), "strategy.entry", EntrySettings())
+    entry = EntrySettings(
+        mode=_choice(e("mode", str), "strategy.entry.mode", ENTRY_MODES),
+        pullback_dip_pct=e("pullback_dip_pct", float, minimum=0.5, maximum=50),
+        pullback_max_dip_pct=e("pullback_max_dip_pct", float, minimum=1, maximum=80),
+        pullback_window_minutes=e("pullback_window_minutes", float, minimum=2, maximum=240),
+        confirm_after_minutes=e("confirm_after_minutes", float, minimum=1, maximum=60),
+        confirm_window_minutes=e("confirm_window_minutes", float, minimum=2, maximum=240),
+    )
+    if entry.pullback_max_dip_pct <= entry.pullback_dip_pct:
+        raise ConfigError("'strategy.entry.pullback_max_dip_pct' must be bigger than pullback_dip_pct.")
+    x = _optional(stg.get("exits"), "strategy.exits", ExitSettings())
+    exits = ExitSettings(
+        mode=_choice(x("mode", str), "strategy.exits.mode", EXIT_MODES),
+        vol_stop_mult=x("vol_stop_mult", float, minimum=0.5, maximum=20),
+        vol_reward_risk=x("vol_reward_risk", float, minimum=0.5, maximum=10),
+        min_stop_pct=x("min_stop_pct", float, minimum=1, maximum=50),
+        max_stop_pct=x("max_stop_pct", float, minimum=1, maximum=60),
+        min_target_pct=x("min_target_pct", float, minimum=1, maximum=100),
+        max_target_pct=x("max_target_pct", float, minimum=1, maximum=300),
+    )
+    if exits.min_stop_pct > exits.max_stop_pct or exits.min_target_pct > exits.max_target_pct:
+        raise ConfigError("In 'strategy.exits', each min_* must be no bigger than its max_*.")
+    return entry, exits
+
+
+def _lab(raw: dict) -> LabSettings:
+    g = _optional(raw.get("lab"), "lab", LabSettings())
+
+    def num_list(key):
+        v = g(key, list)
+        if not isinstance(v, list) or not v or not all(isinstance(x, (int, float)) and 0 <= x <= 100 for x in v):
+            raise ConfigError(f"'lab.{key}' must be a list of scores like [70, 78, 85].")
+        return sorted({float(x) for x in v})
+
+    def mode_list(key, allowed):
+        v = g(key, list)
+        if not isinstance(v, list) or not v:
+            raise ConfigError(f"'lab.{key}' must be a list like [{', '.join(allowed)}].")
+        return [_choice(x, f"lab.{key}", allowed) for x in v]
+
+    return LabSettings(
+        enabled=g("enabled", bool), mode=_choice(g("mode", str), "lab.mode", ("auto", "suggest")),
+        run_every_hours=g("run_every_hours", float, minimum=0.5, maximum=168),
+        days=g("days", float, minimum=1, maximum=60),
+        min_trades=g("min_trades", int, minimum=5, maximum=10000),
+        folds=g("folds", int, minimum=2, maximum=10),
+        thresholds=num_list("thresholds"),
+        entries=mode_list("entries", ENTRY_MODES), exits=mode_list("exits", EXIT_MODES),
+        watch_min_score=g("watch_min_score", float, minimum=0, maximum=100),
+        pause_when_all_losing=g("pause_when_all_losing", bool),
+        send_updates=g("send_updates", bool),
     )

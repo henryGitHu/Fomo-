@@ -20,6 +20,7 @@ case "${1:-help}" in
             sudo journalctl -u "$SERVICE" -f -n 60 ;;
   report)   shift; as_scanner "'$PY' -m scanner.report $*" ;;
   review)   shift; as_scanner "'$PY' -m scanner.learning $*" ;;
+  lab)      shift; as_scanner "'$PY' -m scanner.lab $*" ;;
   learn-now)
             as_scanner "'$PY' -m scanner.learning --retrain" ;;
   reset-account)
@@ -70,6 +71,7 @@ Crypto Momentum Scanner - server commands (it never trades)
   scanner report          paper-trading report  (e.g. scanner report --days 7)
   scanner review          what the bot has learned + latest trade reviews
   scanner learn-now       re-analyse every trade right now
+  scanner lab             strategy lab: test every setup on saved data now (--no-apply = test only)
   scanner reset-account   start the paper account over at \$50 (add --keep-learning to keep lessons)
   scanner test-alert      send a test message to your phone
   scanner send-pnl        send today's paper-trade chart now

@@ -6,6 +6,8 @@ set -euo pipefail
 DIR=/opt/crypto-scanner
 SERVICE=crypto-scanner
 PY="$DIR/.venv/bin/python"
+MPY="$DIR/.venv-majors/bin/python"
+MAJORS=crypto-majors
 REPO=https://github.com/henryGitHu/Fomo-.git
 BRANCH=claude/bot-spec-phase-1-y38wxm
 
@@ -35,6 +37,25 @@ case "${1:-help}" in
             else
               echo "Nothing changed."
             fi ;;
+  majors)   as_scanner "'$PY' -m scanner.majors" ;;
+  majors-install)
+            sudo bash "$DIR/deploy/install-majors.sh" ;;
+  majors-test)
+            [ -x "$MPY" ] || { echo "Install the majors bot first: scanner majors-install"; exit 1; }
+            echo "Saving the latest candles and backtesting both strategies (a minute or two)..."
+            as_scanner "'$MPY' majors/lab.py test" ;;
+  majors-use)
+            [ -x "$MPY" ] || { echo "Install the majors bot first: scanner majors-install"; exit 1; }
+            [ -n "${2:-}" ] || { echo "Which strategy? e.g.  scanner majors-use DipBuyer"; exit 1; }
+            as_scanner "'$MPY' majors/lab.py use '${2//\'/}'"
+            sudo systemctl restart "$MAJORS"; echo "Majors bot restarted." ;;
+  majors-status) systemctl status "$MAJORS" --no-pager -l | head -n 15 ;;
+  majors-logs)
+            echo "Showing the majors bot live - press Ctrl+C to stop watching (it keeps running)."
+            sudo journalctl -u "$MAJORS" -f -n 60 ;;
+  majors-start)   sudo systemctl start "$MAJORS";   echo "Majors bot started." ;;
+  majors-stop)    sudo systemctl stop "$MAJORS";    echo "Majors bot stopped." ;;
+  majors-restart) sudo systemctl restart "$MAJORS"; echo "Majors bot restarted." ;;
   test-alert)
             as_scanner "'$PY' -m scanner.main --test-alert" ;;
   send-pnl) as_scanner "'$PY' -m scanner.main --send-pnl" ;;
@@ -60,6 +81,15 @@ case "${1:-help}" in
             as_scanner "'$PY' -m pip install -q --upgrade pip && '$PY' -m pip install -q -r requirements.txt"
             sudo install -m 755 "$DIR/deploy/scanner" /usr/local/bin/scanner
             sudo systemctl restart "$SERVICE"
+            if [ -x "$MPY" ]; then
+              echo "Updating the majors bot too..."
+              as_scanner "'$MPY' -m pip install -q -r majors/requirements.txt"
+              for u in crypto-majors.service crypto-majors-lab.service crypto-majors-lab.timer; do
+                sudo install -m 644 "$DIR/deploy/$u" "/etc/systemd/system/$u"
+              done
+              sudo systemctl daemon-reload
+              sudo systemctl restart "$MAJORS"
+            fi
             echo "Updated and restarted. Your old settings were saved as config.yaml.bak -"
             echo "if you had changed any settings, run 'scanner edit-config' to re-apply them." ;;
   *)
@@ -72,6 +102,11 @@ Crypto Momentum Scanner - server commands (it never trades)
   scanner review          what the bot has learned + latest trade reviews
   scanner learn-now       re-analyse every trade right now
   scanner lab             strategy lab: test every setup on saved data now (--no-apply = test only)
+  scanner majors          majors paper bot (Freqtrade, big coins): balance and trades
+  scanner majors-install  install the majors paper bot (one time, ~10 minutes)
+  scanner majors-test     backtest the majors strategies on saved candles now
+  scanner majors-use NAME trade with TrendRider or DipBuyer
+  scanner majors-status | majors-logs | majors-start | majors-stop | majors-restart
   scanner reset-account   start the paper account over at \$50 (add --keep-learning to keep lessons)
   scanner test-alert      send a test message to your phone
   scanner send-pnl        send today's paper-trade chart now

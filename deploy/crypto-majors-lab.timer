@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the majors lab once a day
+
+[Timer]
+OnCalendar=*-*-* 04:17
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

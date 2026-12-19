@@ -390,6 +390,62 @@ setup's own edge is measured. Testing 36 setups means the best one looks
 good partly by luck, which is exactly what the walk-forward check guards
 against.
 
+## Majors bot (phase 2: a steadier second paper bot)
+
+Memecoins are the hardest place to find an edge, so phase 2 adds a second
+**paper-only** bot that trades big, liquid coins (BTC, ETH, SOL, XRP, DOGE,
+ADA, LINK, AVAX, LTC, DOT) on **Kraken** prices. Kraken is a US-friendly
+exchange. The bot runs on [Freqtrade](https://www.freqtrade.io), a free,
+widely used open-source trading engine. It runs next to the memecoin
+scanner on your server and reports into the same Telegram digest.
+
+It never places real orders: it runs with `--dry-run`, which removes any
+exchange keys, and its settings contain none. It pretends to have $50, holds
+at most 3 trades and pays Kraken's real fees.
+
+**Install it once** on the server (about 10 minutes; it adds 2 GB of swap so
+the 1 GB server doesn't run out of memory):
+
+```
+scanner update
+scanner majors-install
+```
+
+**Two strategies** (in `majors/strategies/`), both on 1-hour candles:
+- **TrendRider** (the default) buys a breakout above the last 20 hours'
+  high when the trend is clearly up, trails a stop once it's 6% up, and
+  sells when the trend breaks. Stop -8%.
+- **DipBuyer** buys sharp dips inside an uptrend (RSI under 35, below the
+  lower Bollinger band) and sells on the bounce. Targets +6%, stop -6%.
+
+**Testing them honestly.** Kraken only gives out its latest 30 days of
+hourly candles, so the bot saves them every day and builds up its own
+history. Once a day (around 4:17 am) it backtests both strategies with
+Freqtrade's own backtester on everything saved so far. It tests the whole
+period and then each half separately, and compares the result with simply
+holding the coins. The grades use the same words as the memecoin lab:
+PROVEN (60+ days, profitable in both halves), PROMISING, UNCLEAR, LOSING
+or TOO FEW TRADES. The bot doesn't switch strategies by itself; it tells
+you, and you decide.
+
+| Command | What it does |
+|---|---|
+| `scanner majors` | Balance, open trades, recent trades and lab verdicts |
+| `scanner majors-test` | Save the latest candles and backtest both strategies now |
+| `scanner majors-use DipBuyer` | Trade with a different strategy (restarts it) |
+| `scanner majors-status` / `majors-logs` | Is it running? / watch it live |
+| `scanner majors-stop` / `majors-start` | Turn it off / on |
+
+The `majors:` section of `config.yaml` only controls what the scanner shows
+about it. Expect "TOO FEW TRADES" for the first couple of weeks. A
+strategy that can't beat simply holding the coins isn't worth using.
+
+Not built yet, and why:
+- **Grid bots** don't fit Freqtrade. The good open-source grid bots
+  (Passivbot) trade perpetual futures, which most US residents can't use.
+- **Funding-rate arbitrage** also needs perpetual futures. A US-legal route
+  needs checking before any code is written.
+
 ## Time Machine (replay each trade before taking it)
 
 Before each paper trade, the bot replays it **2,000 times** from the
@@ -507,6 +563,8 @@ laptop at all.
 | `scanner learn-now` | Re-analyse every trade right now |
 | `scanner reset-account` | Start the paper account over at $50 |
 | `scanner lab` | Strategy lab: test every setup on saved data now |
+| `scanner majors-install` | Install the phase 2 majors paper bot (see "Majors bot") |
+| `scanner majors` | Majors paper bot: balance and trades |
 | `scanner edit-config` | Change settings, then restart automatically |
 | `scanner telegram-login` | One-time login for Telegram channel reading |
 | `scanner update` | Get the latest version |

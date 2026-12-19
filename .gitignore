@@ -6,3 +6,5 @@ data/
 logs/
 .pytest_cache/
 reports/
+majors/user_data/
+.venv-majors/

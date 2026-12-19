@@ -255,6 +255,15 @@ class LabSettings:
 
 
 @dataclass
+class MajorsSettings:
+    """The optional Freqtrade "majors" paper bot (installed with 'scanner majors-install')."""
+    enabled: bool = True                # show its results when it's installed
+    in_digest: bool = True              # a line in every hourly digest
+    in_daily: bool = True               # its day in the end-of-day summary
+    timeout_seconds: float = 5
+
+
+@dataclass
 class TimeMachineSettings:
     enabled: bool = True
     mode: str = "gate"                  # gate = skip trades whose replays lose, info = only show
@@ -339,6 +348,7 @@ class Config:
     entry: EntrySettings = field(default_factory=EntrySettings)
     exits: ExitSettings = field(default_factory=ExitSettings)
     lab: LabSettings = field(default_factory=LabSettings)
+    majors: MajorsSettings = field(default_factory=MajorsSettings)
 
     @property
     def enabled_chains(self) -> list[Chain]:
@@ -690,6 +700,7 @@ def load_config(config_path: Path | str | None = None,
     cfg.timemachine = _timemachine(raw)
     cfg.entry, cfg.exits = _entry_exits(raw.get("strategy") or {})
     cfg.lab = _lab(raw)
+    cfg.majors = _majors(raw)
     if not cfg.dexscreener.enabled and not cfg.geckoterminal.enabled:
         raise ConfigError("Both DexScreener and GeckoTerminal are disabled - enable at least one.")
     return cfg
@@ -827,3 +838,10 @@ def _lab(raw: dict) -> LabSettings:
         pause_when_all_losing=g("pause_when_all_losing", bool),
         send_updates=g("send_updates", bool),
     )
+
+
+def _majors(raw: dict) -> MajorsSettings:
+    g = _optional(raw.get("majors"), "majors", MajorsSettings())
+    return MajorsSettings(enabled=g("enabled", bool), in_digest=g("in_digest", bool),
+                          in_daily=g("in_daily", bool),
+                          timeout_seconds=g("timeout_seconds", float, minimum=1, maximum=60))

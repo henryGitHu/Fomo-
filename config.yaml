@@ -533,6 +533,24 @@ lab:
 
 
 # ---------------------------------------------------------------------
+# MAJORS BOT (phase 2, optional, server only) - a second paper bot that
+# trades big coins (BTC, ETH, SOL ...) on Kraken prices using Freqtrade.
+# Install it once with 'scanner majors-install'. It's paper only: it runs
+# with --dry-run and has no exchange keys. Its own settings and the
+# strategies live in the majors/ folder. These settings only control
+# what the scanner shows about it; nothing shows until it's installed.
+# ---------------------------------------------------------------------
+majors:
+  enabled: true
+  # A line in every hourly digest: balance, today, open trades, lab verdicts.
+  in_digest: true
+  # Its own end-of-day message at pnl_daily_time.
+  in_daily: true
+  # How long to wait for it to answer (seconds).
+  timeout_seconds: 5
+
+
+# ---------------------------------------------------------------------
 # TIME MACHINE - before each paper trade, replay it thousands of times
 # from the token's own recent 5-minute candles (GeckoTerminal, free) and
 # check how often the target comes before the stop. Also checks what the

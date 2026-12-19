@@ -1,0 +1,22 @@
+[Unit]
+Description=Majors paper bot (Freqtrade on Kraken prices - paper trading only, never real orders)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=scanner
+Group=scanner
+WorkingDirectory=/opt/crypto-scanner
+# --dry-run forces paper trading and removes any exchange keys, whatever the config says.
+ExecStart=/opt/crypto-scanner/.venv-majors/bin/freqtrade trade --dry-run \
+  --config majors/config.json --config majors/user_data/api.json --config majors/user_data/local.json \
+  --userdir majors/user_data --strategy-path majors/strategies
+Restart=always
+RestartSec=60
+# The memecoin scanner gets the CPU first on this small server.
+Nice=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

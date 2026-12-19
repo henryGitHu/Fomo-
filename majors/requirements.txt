@@ -1,0 +1,3 @@
+# Python packages for the "majors" paper bot (kept in its own venv: .venv-majors).
+# Pinned so "scanner update" never jumps to a Freqtrade version nobody has tested.
+freqtrade==2026.11

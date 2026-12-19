@@ -101,6 +101,11 @@ class Summaries:
             due_at = datetime.fromtimestamp(now).replace(hour=hh, minute=mm, second=0).timestamp()
             if now >= due_at and self.storage.get_value(KEY_DAILY) != today:
                 self.send_pnl(now, end_of_day=True)
+                majors = self.majors_lines(now, daily=True) if self.cfg.majors.in_daily else []
+                if majors:
+                    self.sender.send("\n".join(["📊 <b>Majors bot - end of day</b>"] + majors
+                                               + ["<i>Simulated - nothing was bought or sold.</i>"]),
+                                     label="MAJORS BOT")
                 lessons = self.lessons(now)
                 if lessons:
                     self.sender.send(lessons, label="TODAY'S LESSONS")
@@ -150,7 +155,19 @@ class Summaries:
             lab_line = Lab(self.cfg, self.storage).status_line()
             if lab_line:
                 lines.append(html.escape(lab_line))
+        majors = self.majors_lines(now) if self.cfg.majors.in_digest else []
+        if majors:
+            lines += [""] + majors
         return "\n".join(lines)
+
+    def majors_lines(self, now: float, daily: bool = False) -> list[str]:
+        """The Freqtrade majors paper bot, if it's installed (never breaks a summary)."""
+        try:
+            from .majors import MajorsBot
+            return MajorsBot(self.cfg).lines(now, daily=daily)
+        except Exception:                      # noqa: BLE001 - a summary must still go out
+            log.exception("Couldn't read the majors bot")
+            return []
 
     def funnel_lines(self, rows: list[ScanRow], trade_min: float) -> list[str]:
         """Where tokens dropped out in the latest scan, and why tokens that

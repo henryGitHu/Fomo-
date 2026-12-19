@@ -1,0 +1,10 @@
+[Unit]
+Description=Majors lab - save the day's Kraken candles and backtest the majors strategies
+
+[Service]
+Type=oneshot
+User=scanner
+Group=scanner
+WorkingDirectory=/opt/crypto-scanner
+ExecStart=/opt/crypto-scanner/.venv-majors/bin/python majors/lab.py test
+Nice=10
